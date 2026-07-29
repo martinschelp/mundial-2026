@@ -1,12 +1,20 @@
-# Datos crudos (públicos, descargar de la fuente — ver README)
+# Datos crudos (públicos / pesados — ver README)
 results.csv
+fifaindex_history_raw.csv
+fifaindex_ratings_scraped.csv
 fifa_ranking.csv
 
-# Modelos y artefactos pesados
+# Modelos, estudios de Optuna y artefactos pesados
 *.pkl
 *.db
-lgbm_poisson/
-*.xlsx
+modelos/
+modelos_v2/
+*.log
+
+# Ramas experimentales
+*_v2.*
+*_v3.*
+*_v4.*
 
 # Python
 __pycache__/

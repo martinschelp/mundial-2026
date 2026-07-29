@@ -10,16 +10,21 @@ Por que Poisson:
   probabilidades hablan el mismo idioma (a diferencia de regression_l1,
   que predice la mediana).
 
-Claves metodologicas (iguales al script de regresion):
+Claves metodologicas:
 - Forma reciente con shift(1) -> sin data leakage.
-- Ranking FIFA "vigente a la fecha del partido" via merge_asof.
+- Elo (eloratings.net) reconstruido partido a partido -> rating pre-partido.
 - Split temporal para la evaluacion final (holdout).
 - Optimizacion con TimeSeriesSplit (CV temporal) -> la busqueda no ve el futuro.
 - 2 modelos (home_score y away_score) con el mismo set de hiperparametros.
+- Ensemble multi-semilla: cada modelo se promedia sobre N_SEEDS random_state
+  para reducir la varianza de la prediccion.
 """
 
 import difflib
+import hashlib
 import json
+import os
+import sys
 from datetime import datetime
 
 import joblib
@@ -38,6 +43,11 @@ optuna.logging.set_verbosity(optuna.logging.WARNING)
 ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 print(f"\n[{ts}]  Iniciando script (Poisson)...")
 
+# Modo "solo predecir": `python lgbm_poisson_fifa.py --predict` carga los modelos
+# guardados (modelos_poisson.pkl) en vez de tunear/reentrenar el semillerio.
+# Igual recalcula features (Elo/forma al dia) -> predice rapido (~segundos).
+PREDICT_ONLY = "--predict" in sys.argv
+
 # ---------------------------------------------------------------------------
 # 1) Cargar datos
 # ---------------------------------------------------------------------------
@@ -45,67 +55,111 @@ df = pd.read_csv("results.csv")
 df["date"] = pd.to_datetime(df["date"])
 df = df.dropna(subset=["home_score", "away_score"])
 df = df.sort_values("date").reset_index(drop=True)
+
+# ---------------------------------------------------------------------------
+# 1b) Elo (World Football Elo Ratings, metodologia de eloratings.net)
+#     No existe un historico descargable: eloratings.net solo publica el rating
+#     ACTUAL. Lo reconstruimos nosotros recorriendo los partidos en orden
+#     cronologico -> cada partido recibe el rating PREVIO de cada equipo (sin
+#     leakage) y la "antiguedad" del rating (dias desde su ultimo partido).
+#     Se calcula sobre TODO el historial (desde 1872) para que los ratings
+#     lleguen "calientes" al filtro de 2000.
+#
+#     Formula:  R_new = R_old + K * (W - We)
+#       We_home = 1 / (10^(-dr/400) + 1),  dr = R_home + ventaja_local - R_away
+#       W = 1 (gana) / 0.5 (empata) / 0 (pierde)
+#       K = K0(torneo) * G(diferencia de goles)
+# ---------------------------------------------------------------------------
+ELO_INIT = 1500.0      # rating inicial de todo equipo nuevo
+ELO_HOME_ADV = 100.0   # ventaja de jugar de local (no se aplica en cancha neutral)
+
+
+def _elo_k0(tournament):
+    """Peso del partido segun importancia del torneo (escala de eloratings.net)."""
+    t = str(tournament).lower()
+    if t == "friendly":
+        return 20.0
+    if "world cup" in t and "qualif" not in t:        # fase final del Mundial
+        return 60.0
+    if "qualif" in t:                                 # eliminatorias (mundial/continental)
+        return 40.0
+    majors = ("uefa euro", "copa américa", "copa america", "african cup",
+              "afc asian cup", "gold cup", "confederations", "nations league",
+              "concacaf championship", "oceania nations")
+    if any(m in t for m in majors):                   # campeonatos continentales / Confed
+        return 50.0
+    return 30.0                                       # resto de torneos
+
+
+def _elo_g(goal_diff):
+    """Multiplicador por diferencia de goles (mas goleada -> mayor ajuste)."""
+    n = abs(goal_diff)
+    if n <= 1:
+        return 1.0
+    if n == 2:
+        return 1.5
+    return (11.0 + n) / 8.0
+
+
+elo_now = {}          # ultimo rating conocido de cada equipo
+elo_last_date = {}    # fecha del ultimo partido de cada equipo (para la antiguedad)
+_hp, _ap, _ah, _aa = [], [], [], []   # pre-ratings y antiguedades (home/away)
+for row in df.itertuples(index=False):
+    h, a = row.home_team, row.away_team
+    rh = elo_now.get(h, ELO_INIT)
+    ra = elo_now.get(a, ELO_INIT)
+    # antiguedad del rating = dias desde la ultima actualizacion (NaN si debuta)
+    age_h = (row.date - elo_last_date[h]).days if h in elo_last_date else np.nan
+    age_a = (row.date - elo_last_date[a]).days if a in elo_last_date else np.nan
+    _hp.append(rh); _ap.append(ra); _ah.append(age_h); _aa.append(age_a)
+    # actualizacion post-partido (suma cero: lo que gana uno lo pierde el otro)
+    neutral = str(row.neutral).strip().upper() == "TRUE"
+    dr = rh + (0.0 if neutral else ELO_HOME_ADV) - ra
+    we_home = 1.0 / (10.0 ** (-dr / 400.0) + 1.0)
+    gd = row.home_score - row.away_score
+    w_home = 1.0 if gd > 0 else (0.5 if gd == 0 else 0.0)
+    k = _elo_k0(row.tournament) * _elo_g(gd)
+    delta = k * (w_home - we_home)
+    elo_now[h] = rh + delta
+    elo_now[a] = ra - delta
+    elo_last_date[h] = row.date
+    elo_last_date[a] = row.date
+
+df["home_rating_pre_match"] = _hp     # Elo del local antes del pitido inicial
+df["away_rating_pre_match"] = _ap     # Elo del visitante antes del pitido inicial
+df["rating_diff"] = df["home_rating_pre_match"] - df["away_rating_pre_match"]
+df["rating_age_days_home"] = _ah      # que tan viejo es el rating del local
+df["rating_age_days_away"] = _aa      # que tan viejo es el rating del visitante
+
+df = df.query("date >= '2000-01-01'")  # partidos desde 2000
 df["match_id"] = df.index
 
-fifa = pd.read_csv("fifa_ranking.csv")
-fifa["rank_date"] = pd.to_datetime(fifa["rank_date"])
+# Ratings EA FIFA/FC por AÑO (panel historico scrapeado de fifaindex, 2010-2026).
+# A cada partido se le aplica el rating del equipo VIGENTE EN EL AÑO del partido
+# (no el de fc26 para todo). Los años fuera de 2010-2026 se clampean al borde
+# (un partido de 2007 usa el rating 2010; uno futuro, el de 2026). Equipos sin
+# panel -> NaN (LightGBM lo maneja). Cobertura: ~20 equipos con historia real,
+# el resto interpolado/backfilleado (ver fifaindex_history_panel.csv col 'real').
+ratings = pd.read_csv("fifaindex_history_panel.csv")   # team, year, att, mid, def, ovr, real
+PANEL_YMIN, PANEL_YMAX = int(ratings["year"].min()), int(ratings["year"].max())
 
-# Ratings de EA Sports FC 2026 (ataque/medio/defensa por seleccion).
-# Son valores ACTUALES (no hay historico por fecha): se aplica el mismo rating
-# a todos los partidos de cada equipo. Los equipos sin rating quedan en NaN
-# (LightGBM maneja NaN de forma nativa, no hace falta imputar).
-ratings = pd.read_csv("fc26_ratings.csv")
-
-# Mapear nombres de results.csv -> nombres del ranking FIFA
-NAME_MAP = {
-    "United States": "USA",
-    "South Korea": "Korea Republic",
-    "North Korea": "Korea DPR",
-    "Iran": "IR Iran",
-    "China": "China PR",
-    "Ivory Coast": "Côte d'Ivoire",
-    "DR Congo": "Congo DR",
-    "Eswatini": "Swaziland",
-    "Cape Verde": "Cabo Verde",
-    "Kyrgyzstan": "Kyrgyz Republic",
-    "Taiwan": "Chinese Taipei",
-    "Brunei": "Brunei Darussalam",
-    "Saint Kitts and Nevis": "St. Kitts and Nevis",
-    "Saint Lucia": "St. Lucia",
-    "Saint Vincent and the Grenadines": "St. Vincent / Grenadines",
-    "United States Virgin Islands": "US Virgin Islands",
-}
-# Pasamos el ranking al "idioma" de results.csv (invertimos el map)
-inv = {v: k for k, v in NAME_MAP.items()}
-fifa["team"] = fifa["country_full"].replace(inv)
-fifa = fifa.sort_values("rank_date")[["team", "rank_date", "rank", "total_points"]]
-
-
-def add_fifa_rank(df, side):
-    """Agrega rank y puntos FIFA del equipo 'side' (home/away) vigentes a la fecha."""
-    col = f"{side}_team"
-    left = df[["match_id", "date", col]].rename(columns={col: "team"}).sort_values("date")
-    merged = pd.merge_asof(
-        left, fifa, left_on="date", right_on="rank_date",
-        by="team", direction="backward",
-    )
-    merged = merged.rename(columns={"rank": f"{side}_rank", "total_points": f"{side}_points"})
-    return merged[["match_id", f"{side}_rank", f"{side}_points"]]
-
-
-df = df.merge(add_fifa_rank(df, "home"), on="match_id")
-df = df.merge(add_fifa_rank(df, "away"), on="match_id")
+# Nota: ya NO usamos el ranking FIFA. El Elo reconstruido (seccion 1b) mide la
+# fuerza del equipo y duplicaba al rank FIFA; la "fuerza de rivales recientes"
+# tambien se mide ahora con el Elo del rival (seccion 2), no con el rank FIFA.
 
 
 def add_fc_ratings(df, side):
-    """Agrega los ratings FC26 (att/mid/def/ovr) del equipo 'side' (home/away)."""
+    """Agrega los ratings (att/mid/def/ovr) del equipo 'side' segun el AÑO del partido."""
     col = f"{side}_team"
+    d = df[["match_id", col, "date"]].copy()
+    d["ryear"] = d["date"].dt.year.clip(PANEL_YMIN, PANEL_YMAX)
     r = ratings.rename(columns={
-        "team": col,
+        "team": col, "year": "ryear",
         "att": f"{side}_att", "mid": f"{side}_mid",
         "def": f"{side}_def", "ovr": f"{side}_ovr",
-    })
-    return df.merge(r, on=col, how="left")
+    })[[col, "ryear", f"{side}_att", f"{side}_mid", f"{side}_def", f"{side}_ovr"]]
+    d = d.merge(r, on=[col, "ryear"], how="left")
+    return df.merge(d[["match_id", f"{side}_att", f"{side}_mid", f"{side}_def", f"{side}_ovr"]], on="match_id")
 
 
 df = add_fc_ratings(df, "home")
@@ -113,13 +167,14 @@ df = add_fc_ratings(df, "away")
 
 # ---------------------------------------------------------------------------
 # 2) Forma reciente + "contra quien" (sin leakage)
-#    opp_rank = ranking FIFA del rival enfrentado en cada partido de la ventana.
+#    opp_elo = Elo pre-partido del rival enfrentado en cada partido de la ventana
+#    (reemplaza al ranking FIFA: misma idea de "fuerza de calendario", ahora con Elo).
 # ---------------------------------------------------------------------------
-home = df[["match_id", "date", "home_team", "home_score", "away_score", "away_rank"]].copy()
-home.columns = ["match_id", "date", "team", "gf", "ga", "opp_rank"]
+home = df[["match_id", "date", "home_team", "home_score", "away_score", "away_rating_pre_match"]].copy()
+home.columns = ["match_id", "date", "team", "gf", "ga", "opp_elo"]
 home["side"] = "home"
-away = df[["match_id", "date", "away_team", "away_score", "home_score", "home_rank"]].copy()
-away.columns = ["match_id", "date", "team", "gf", "ga", "opp_rank"]
+away = df[["match_id", "date", "away_team", "away_score", "home_score", "home_rating_pre_match"]].copy()
+away.columns = ["match_id", "date", "team", "gf", "ga", "opp_elo"]
 away["side"] = "away"
 long = pd.concat([home, away]).sort_values(["team", "date"])
 
@@ -127,14 +182,14 @@ WINDOW = 10
 g = long.groupby("team", group_keys=False)
 long["gf_form"] = g["gf"].apply(lambda s: s.shift(1).rolling(WINDOW, min_periods=3).mean())
 long["ga_form"] = g["ga"].apply(lambda s: s.shift(1).rolling(WINDOW, min_periods=3).mean())
-# fuerza de los rivales recientes: ranking FIFA promedio de los ultimos rivales
-long["opp_rank_form"] = g["opp_rank"].apply(lambda s: s.shift(1).rolling(WINDOW, min_periods=3).mean())
+# fuerza de los rivales recientes: Elo promedio de los ultimos rivales
+long["opp_elo_form"] = g["opp_elo"].apply(lambda s: s.shift(1).rolling(WINDOW, min_periods=3).mean())
 
-cols_form = ["gf_form", "ga_form", "opp_rank_form"]
+cols_form = ["gf_form", "ga_form", "opp_elo_form"]
 hf = long[long.side == "home"][["match_id"] + cols_form]
-hf.columns = ["match_id", "home_gf_form", "home_ga_form", "home_opp_rank_form"]
+hf.columns = ["match_id", "home_gf_form", "home_ga_form", "home_opp_elo_form"]
 af = long[long.side == "away"][["match_id"] + cols_form]
-af.columns = ["match_id", "away_gf_form", "away_ga_form", "away_opp_rank_form"]
+af.columns = ["match_id", "away_gf_form", "away_ga_form", "away_opp_elo_form"]
 df = df.merge(hf, on="match_id").merge(af, on="match_id")
 
 # ---------------------------------------------------------------------------
@@ -166,7 +221,6 @@ df = df.merge(h2h[["match_id", "h2h_diff", "h2h_n"]], on="match_id")
 # ---------------------------------------------------------------------------
 df["neutral"] = df["neutral"].astype(int)
 df["is_friendly"] = (df["tournament"] == "Friendly").astype(int)
-df["rank_diff"] = df["away_rank"] - df["home_rank"]      # +: rival peor rankeado
 
 # Ratings FC26: ataque/medio/defensa/overall + diferencias de matchup
 # (ataque propio vs defensa rival). Se permiten NaN -> LightGBM los maneja.
@@ -179,19 +233,25 @@ RATING_FEATS = [
     "att_vs_def_home", "att_vs_def_away",
 ]
 
+# Features de Elo (eloratings.net) reconstruido en la seccion 1b.
+ELO_FEATS = [
+    "home_rating_pre_match", "away_rating_pre_match", "rating_diff",
+    "rating_age_days_home", "rating_age_days_away",
+]
+
 features = [
-    "home_rank", "away_rank", "rank_diff",
-    "home_points", "away_points",
     "home_gf_form", "home_ga_form",
     "away_gf_form", "away_ga_form",
-    "home_opp_rank_form", "away_opp_rank_form",   # contra quien (fuerza rivales)
+    "home_opp_elo_form", "away_opp_elo_form",     # contra quien (fuerza rivales, via Elo)
     "h2h_diff", "h2h_n",                          # head-to-head
     "neutral", "is_friendly",
-] + RATING_FEATS
+] + ELO_FEATS + RATING_FEATS
 TARGETS = ["home_score", "away_score"]
-# Solo exigimos que esten las features "siempre disponibles"; los ratings FC26
-# pueden faltar (equipos no incluidos) y se dejan en NaN para no perder partidos.
-required = [f for f in features if f not in RATING_FEATS]
+# Solo exigimos que esten las features "siempre disponibles". Se permiten NaN en:
+#  - ratings FC26 (equipos no incluidos),
+#  - antiguedad de Elo (NaN solo en el debut de un equipo; LightGBM maneja NaN).
+NULLABLE = RATING_FEATS + ["rating_age_days_home", "rating_age_days_away"]
+required = [f for f in features if f not in NULLABLE]
 data = df.dropna(subset=required).reset_index(drop=True)
 
 X = data[features]
@@ -203,7 +263,7 @@ y = data[TARGETS]
 split = int(len(data) * 0.7)
 X_train, X_test = X.iloc[:split], X.iloc[split:]
 y_train, y_test = y.iloc[:split], y.iloc[split:]
-print(f"Partidos usables (con ranking FIFA): {len(data)}  |  train {len(X_train)}  test {len(X_test)}")
+print(f"Partidos usables (con forma reciente): {len(data)}  |  train {len(X_train)}  test {len(X_test)}")
 
 # Parametros fijos (no se optimizan). Igual que el script de regresion pero
 # con objective/metric = poisson (predice la media de un conteo >= 0).
@@ -225,14 +285,17 @@ FIXED = {
 # ---------------------------------------------------------------------------
 # 5) Optimizacion de hiperparametros con Optuna + CV temporal
 # ---------------------------------------------------------------------------
-N_TRIALS = 307                              # total acumulado entre ejecuciones
+N_TRIALS = 500                              # total acumulado entre ejecuciones
 N_SPLITS = 5
-# v2: estudio nuevo tras agregar las features de ratings FC26 (att/mid/def/ovr).
-# Se re-optimiza desde cero sobre el set completo. El estudio viejo
-# (optuna_lgbm_poisson.db) queda intacto como backup.
-STUDY_NAME = "lgbm_poisson_fifa_v2"
-STORAGE = "sqlite:///optuna_lgbm_poisson_v2.db"   # base nueva (no pisa la v1)
-CHECKPOINT = "best_params_poisson.json"        # snapshot legible del mejor resultado
+# Persistencia del estudio: estudio EN MEMORIA (lecturas rapidas para el sampler)
+# que se vuelca a disco con joblib cada PERSIST_EVERY trials. Asi no escribimos a
+# disco trial por trial (lo que con SQLite, ademas, relee todo y enlentece el tuning).
+# Contra: si se corta, se pierden hasta PERSIST_EVERY trials (no todos).
+STUDY_PKL = "optuna_lgbm_poisson_v4.pkl"       # snapshot del estudio (resumible)
+STORAGE_SQLITE_VIEJO = "sqlite:///optuna_lgbm_poisson_v4.db"  # solo para migrar 1 vez
+STUDY_NAME = "lgbm_poisson_fifa_v4"
+PERSIST_EVERY = 10                             # guardar el estudio cada N trials
+CHECKPOINT = "best_params_poisson.json"        # JSON del MEJOR trial (al final)
 
 
 def objective(trial):
@@ -265,7 +328,8 @@ def objective(trial):
 
 
 def log_trial(study, trial):
-    """Imprime cada trial y, cada 10 trials, guarda el mejor resultado en JSON."""
+    """Imprime cada trial; cada PERSIST_EVERY guarda el estudio a disco (joblib).
+    El estudio vive en memoria (rapido); el dump periodico permite retomar."""
     mejor = "  <-- mejor" if trial.number == study.best_trial.number else ""
     params = "  ".join(
         f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}"
@@ -276,31 +340,33 @@ def log_trial(study, trial):
     print(f"[{ts}]  trial {trial.number:3d}  MAE={trial.value:.4f}  iters~{it}{mejor}")
     print(f"                       {params}")
 
-    n_done = len(study.get_trials(states=(optuna.trial.TrialState.COMPLETE,)))
-    if n_done % 10 == 0:
-        with open(CHECKPOINT, "w") as fh:
-            json.dump(
-                {"n_trials": n_done,
-                 "best_value": study.best_value,
-                 "best_params": study.best_params},
-                fh, indent=2,
-            )
-        print(f"         [checkpoint: {n_done} trials -> {CHECKPOINT}]")
+    n_done = len(study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.COMPLETE,)))
+    if n_done % PERSIST_EVERY == 0:
+        joblib.dump(study, STUDY_PKL)
+        print(f"         [guardado estudio: {n_done} trials -> {STUDY_PKL} | mejor MAE {study.best_value:.4f}]")
 
 
-# Storage persistente: cada trial se guarda en SQLite. Si se corta la ejecucion,
-# al re-correr el script retoma el estudio y sigue desde donde quedo.
+# Estudio EN MEMORIA + dump a disco cada PERSIST_EVERY trials (callback). Para
+# retomar: si existe el .pkl lo cargo; si no, migro UNA vez los trials del .db viejo.
 print(f"\nOptimizando hiperparametros (objetivo {N_TRIALS} trials, CV temporal {N_SPLITS} folds)...")
-study = optuna.create_study(
-    study_name=STUDY_NAME, storage=STORAGE,
-    direction="minimize", load_if_exists=True,
-)
-ya_hechos = len(study.get_trials(states=(optuna.trial.TrialState.COMPLETE,)))
+if os.path.exists(STUDY_PKL):
+    study = joblib.load(STUDY_PKL)
+    print(f"Estudio cargado de {STUDY_PKL}")
+else:
+    study = optuna.create_study(direction="minimize")
+    if os.path.exists("optuna_lgbm_poisson_v4.db"):   # migracion unica desde SQLite
+        viejo = optuna.load_study(study_name=STUDY_NAME, storage=STORAGE_SQLITE_VIEJO)
+        study.add_trials(viejo.get_trials(deepcopy=False))
+        print(f"Migrados {len(study.trials)} trials del SQLite viejo a memoria.")
+    joblib.dump(study, STUDY_PKL)   # persisto ya el .pkl (no re-migrar la proxima)
+
+ya_hechos = len(study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.COMPLETE,)))
 restantes = max(0, N_TRIALS - ya_hechos)
 if ya_hechos:
     print(f"Estudio existente: {ya_hechos} trials ya completados, faltan {restantes}.")
 if restantes:
     study.optimize(objective, n_trials=restantes, callbacks=[log_trial])
+    joblib.dump(study, STUDY_PKL)   # dump final (por si el ultimo bloque no cae en multiplo)
 else:
     print("Ya se alcanzo el objetivo de trials; uso los resultados guardados.")
 
@@ -314,65 +380,189 @@ print("Mejores hiperparametros:")
 for k, v in study.best_params.items():
     print(f"  {k:18s} {v}")
 
-# ---------------------------------------------------------------------------
-# 6) Evaluar en el holdout (modelos entrenados solo con train)
-# ---------------------------------------------------------------------------
-eval_models = {t: LGBMRegressor(**best_params).fit(X_train, y_train[t]) for t in TARGETS}
-pred = {t: eval_models[t].predict(X_test) for t in TARGETS}
-
-mae_home = mean_absolute_error(y_test["home_score"], pred["home_score"])
-mae_away = mean_absolute_error(y_test["away_score"], pred["away_score"])
-print(f"\nMAE goles local:     {mae_home:.3f}")
-print(f"MAE goles visitante: {mae_away:.3f}")
-
-outcome = lambda h, a: np.sign(np.asarray(h) - np.asarray(a))
-real = outcome(y_test["home_score"], y_test["away_score"])
-guess = outcome(np.round(pred["home_score"]), np.round(pred["away_score"]))
-acierto_1x2 = (real == guess).mean()
-print(f"Acierto del resultado (1X2): {acierto_1x2:.1%}")
-
-print("\nImportancia de cada feature (modelo home_score):")
-for f, imp in sorted(zip(features, eval_models["home_score"].feature_importances_), key=lambda x: -x[1]):
-    print(f"  {f:16s} {imp}")
-
-# Guardar metricas de evaluacion del LightGBM
-with open("metricas_poisson.json", "w") as fh:
-    json.dump({
-        "mae_cv": round(float(study.best_value), 4),
-        "mae_holdout_home": round(float(mae_home), 4),
-        "mae_holdout_away": round(float(mae_away), 4),
-        "acierto_1x2_holdout": round(float(acierto_1x2), 4),
-        "n_test": int(len(y_test)),
-        "n_estimators": final_iters,
-        "best_params": best_params,
-    }, fh, indent=2)
-
-# Guardar importancia de features de ambos modelos en CSV
-imp_df = pd.DataFrame({
-    "feature": features,
-    "importancia_home": eval_models["home_score"].feature_importances_,
-    "importancia_away": eval_models["away_score"].feature_importances_,
-}).sort_values("importancia_home", ascending=False)
-imp_df.to_csv("importancia_features_poisson.csv", index=False)
-print("Metricas en metricas_poisson.json | importancias en importancia_features_poisson.csv")
+# JSON del MEJOR trial: se escribe UNA sola vez, recien terminados todos los
+# trials (no cada 10). El dump periodico del estudio (.pkl) es lo que permite
+# retomar; este JSON es solo el snapshot legible del mejor resultado.
+if not PREDICT_ONLY:
+    with open(CHECKPOINT, "w") as fh:
+        json.dump({"n_trials": ya_hechos + restantes,
+                   "best_value_mae_cv": round(float(study.best_value), 4),
+                   "n_estimators": final_iters,
+                   "best_params": best_params}, fh, indent=2)
+    print(f"Mejor trial -> {CHECKPOINT}")
 
 # ---------------------------------------------------------------------------
-# 6b) Modelos FINALES: reentrenados con el 100% de los datos para predecir
+# 5b) Semillerio (seed ensemble), estilo dmeyf
+#     En vez de un solo modelo, entrenamos N_SEEDS modelos con los MISMOS
+#     hiperparametros pero distinta semilla y promediamos las predicciones
+#     (la lambda de Poisson). Reduce la varianza del random_state -> resultado
+#     mas estable y menos dependiente de la suerte de una sola corrida.
+#
+#     Las semillas se eligen como primos al azar entre 100k y 1M, muestreados
+#     de forma reproducible a partir de una "semilla primigenia" fija
+#     (mismo criterio que el workflow de referencia: 60 semillas).
 # ---------------------------------------------------------------------------
-final_models = {t: LGBMRegressor(**best_params).fit(X, y[t]) for t in TARGETS}
+SEMILLA_PRIMIGENIA = 250007
+N_SEEDS = 200
 
-# Persistir modelos + hiperparametros para predecir sin re-optimizar
-joblib.dump(final_models, "modelos_poisson.pkl")
-with open("best_params_poisson.json", "w") as fh:
-    json.dump({"best_value_mae_cv": round(study.best_value, 4),
-               "n_estimators": final_iters,
-               "best_params": best_params}, fh, indent=2)
-print("Modelos guardados en modelos_poisson.pkl | hiperparametros en best_params_poisson.json")
+
+def _primos(lo, hi):
+    """Criba de Eratostenes -> array de primos en [lo, hi]."""
+    sieve = np.ones(hi + 1, dtype=bool)
+    sieve[:2] = False
+    for p in range(2, int(hi ** 0.5) + 1):
+        if sieve[p]:
+            sieve[p * p::p] = False
+    pr = np.nonzero(sieve)[0]
+    return pr[(pr >= lo) & (pr <= hi)]
+
+
+_rng = np.random.default_rng(SEMILLA_PRIMIGENIA)
+SEEDS = [int(s) for s in _rng.choice(_primos(100_000, 1_000_000), size=N_SEEDS, replace=False)]
+
+
+MODELS_DIR = "modelos"   # checkpoints por semilla (semillerio resumible)
+
+
+def _fingerprint(Xtr, ytr):
+    """Hash corto de (hiperparametros + datos + target). Si algo cambia, cambia
+    el fingerprint -> el cache de modelos no se reusa por error entre configs."""
+    h = hashlib.md5()
+    h.update(json.dumps(best_params, sort_keys=True, default=str).encode())
+    h.update(pd.util.hash_pandas_object(Xtr, index=True).values.tobytes())
+    h.update(pd.util.hash_pandas_object(ytr, index=True).values.tobytes())
+    return h.hexdigest()[:12]
+
+
+def fit_ensemble(Xtr, ytr, label=""):
+    """Entrena un LGBMRegressor por semilla (mismos hiperparametros).
+
+    Resumible (estilo dmeyf): cada modelo se guarda apenas se entrena y se
+    saltea si ya existe en disco. El fingerprint en el nombre garantiza que solo
+    se reusan modelos de EXACTAMENTE la misma config (params + datos + target).
+    """
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    tag = _fingerprint(Xtr, ytr)
+    models, n_cache = [], 0
+    for s in SEEDS:
+        path = os.path.join(MODELS_DIR, f"{label}_{tag}_s{s}.pkl")
+        if os.path.exists(path):
+            models.append(joblib.load(path))
+            n_cache += 1
+        else:
+            m = LGBMRegressor(**{**best_params, "random_state": s}).fit(Xtr, ytr)
+            joblib.dump(m, path)
+            models.append(m)
+    print(f"  [{label}: {n_cache}/{N_SEEDS} de cache, {N_SEEDS - n_cache} entrenadas]")
+    return models
+
+
+def predict_ens(models, Xq):
+    """Promedia las predicciones de un ensemble de modelos (lambda Poisson media)."""
+    return np.mean([m.predict(Xq) for m in models], axis=0)
+
+
+def signo_1x2_matriz(lam_h, lam_a, max_goles=10):
+    """Resultado mas probable via matriz de Poisson (igual criterio que predecir_prob):
+    +1 local, 0 empate, -1 visita. Vectoriza sobre arrays de lambdas."""
+    ks = np.arange(max_goles + 1)
+    lam_h, lam_a = np.asarray(lam_h, float), np.asarray(lam_a, float)
+    res = np.empty(len(lam_h))
+    for i in range(len(lam_h)):
+        M = np.outer(poisson.pmf(ks, lam_h[i]), poisson.pmf(ks, lam_a[i]))
+        pl, pe, pv = np.tril(M, -1).sum(), np.trace(M), np.triu(M, 1).sum()
+        res[i] = (1.0, 0.0, -1.0)[int(np.argmax([pl, pe, pv]))]
+    return res
+
+
+# ---------------------------------------------------------------------------
+# 6) Modelos finales + evaluacion
+#    Modo normal: entrena el semillerio (holdout + final) y guarda el .pkl.
+#    Modo --predict: carga modelos_poisson.pkl (NO tunea ni reentrena) -> corre
+#    en segundos; solo recalcula features con el Elo al dia y predice.
+# ---------------------------------------------------------------------------
+if PREDICT_ONLY:
+    print("\n[--predict] Cargo modelos_poisson.pkl (sin tunear ni reentrenar el semillerio)...")
+    final_models = joblib.load("modelos_poisson.pkl")
+else:
+    # --- 6a) Evaluar en el holdout (ensemble entrenado solo con train) ---
+    print(f"\nEntrenando ensemble de {N_SEEDS} semillas para el holdout...")
+    eval_models = {t: fit_ensemble(X_train, y_train[t], label=f"eval_{t}") for t in TARGETS}
+    pred = {t: predict_ens(eval_models[t], X_test) for t in TARGETS}
+
+    mae_home = mean_absolute_error(y_test["home_score"], pred["home_score"])
+    mae_away = mean_absolute_error(y_test["away_score"], pred["away_score"])
+    print(f"\nMAE goles local:     {mae_home:.3f}")
+    print(f"MAE goles visitante: {mae_away:.3f}")
+
+    # 1X2 por MATRIZ de probabilidades (argmax L/E/V), igual que predecir_prob.
+    # Es la forma correcta y consistente con como se predice de verdad; el viejo
+    # proxy round(lambda) subestimaba el acierto.
+    real = np.sign(y_test["home_score"].values - y_test["away_score"].values)
+    guess = signo_1x2_matriz(pred["home_score"], pred["away_score"])
+    acierto_1x2 = (real == guess).mean()
+    acierto_1x2_round = (real == np.sign(np.round(pred["home_score"]) - np.round(pred["away_score"]))).mean()
+    print(f"Acierto 1X2 (matriz): {acierto_1x2:.1%}   |   (round, viejo proxy): {acierto_1x2_round:.1%}")
+
+    # Acierto del MARCADOR EXACTO. Dos lecturas:
+    #  - moda: marcador mas probable del modelo = floor(lambda) por lado (== marcador_top).
+    #  - round: prediccion redondeada (mismo criterio que el 1X2 de arriba).
+    yh, ya = y_test["home_score"].values, y_test["away_score"].values
+    moda_h, moda_a = np.floor(pred["home_score"]).astype(int), np.floor(pred["away_score"]).astype(int)
+    round_h, round_a = np.round(pred["home_score"]).astype(int), np.round(pred["away_score"]).astype(int)
+    exacto_moda = ((moda_h == yh) & (moda_a == ya)).mean()
+    exacto_round = ((round_h == yh) & (round_a == ya)).mean()
+    print(f"Acierto marcador exacto (moda):  {exacto_moda:.1%}")
+    print(f"Acierto marcador exacto (round): {exacto_round:.1%}")
+
+    # Importancia promediada sobre las semillas del ensemble
+    imp_home = np.mean([m.feature_importances_ for m in eval_models["home_score"]], axis=0)
+    imp_away = np.mean([m.feature_importances_ for m in eval_models["away_score"]], axis=0)
+    print(f"\nImportancia de cada feature (modelo home_score, promedio {N_SEEDS} semillas):")
+    for f, imp in sorted(zip(features, imp_home), key=lambda x: -x[1]):
+        print(f"  {f:16s} {imp:.0f}")
+
+    # Guardar metricas de evaluacion del LightGBM
+    with open("metricas_poisson.json", "w") as fh:
+        json.dump({
+            "mae_cv": round(float(study.best_value), 4),
+            "mae_holdout_home": round(float(mae_home), 4),
+            "mae_holdout_away": round(float(mae_away), 4),
+            "acierto_1x2_holdout": round(float(acierto_1x2), 4),          # por matriz
+            "acierto_1x2_round_holdout": round(float(acierto_1x2_round), 4),
+            "acierto_exacto_moda_holdout": round(float(exacto_moda), 4),
+            "acierto_exacto_round_holdout": round(float(exacto_round), 4),
+            "n_test": int(len(y_test)),
+            "n_estimators": final_iters,
+            "n_seeds": N_SEEDS,
+            "best_params": best_params,
+        }, fh, indent=2)
+
+    # Guardar importancia de features de ambos modelos en CSV
+    imp_df = pd.DataFrame({
+        "feature": features,
+        "importancia_home": imp_home,
+        "importancia_away": imp_away,
+    }).sort_values("importancia_home", ascending=False)
+    imp_df.to_csv("importancia_features_poisson.csv", index=False)
+    print("Metricas en metricas_poisson.json | importancias en importancia_features_poisson.csv")
+
+    # --- 6b) Modelos FINALES: ensemble reentrenado con el 100% de los datos ---
+    print(f"Entrenando ensemble final de {N_SEEDS} semillas con el 100% de los datos...")
+    final_models = {t: fit_ensemble(X, y[t], label=f"final_{t}") for t in TARGETS}
+
+    # Persistir modelos para predecir sin re-optimizar (el best_params.json ya se
+    # escribio al terminar el tuning, no hace falta de nuevo aca).
+    joblib.dump(final_models, "modelos_poisson.pkl")
+    print("Modelos guardados en modelos_poisson.pkl")
 
 # ---------------------------------------------------------------------------
 # 7) Predecir un partido nuevo
 # ---------------------------------------------------------------------------
 EQUIPOS = sorted(set(long["team"]))          # todos los nombres validos (en ingles)
+# Fecha de referencia para la antiguedad del Elo al predecir (dias desde el
+# ultimo partido de cada equipo hasta hoy).
+AS_OF = pd.Timestamp(datetime.now().date())
 
 # Alias frecuentes en espanol -> nombre real del dataset
 ALIAS = {
@@ -425,16 +615,10 @@ def _fila_features(home_team, away_team, neutral, is_friendly):
 
     def ultima_forma(team):
         h = long[(long["team"] == team)].sort_values("date").tail(1)
-        if h.empty or h[["gf_form", "ga_form", "opp_rank_form"]].isna().any(axis=None):
+        if h.empty or h[["gf_form", "ga_form", "opp_elo_form"]].isna().any(axis=None):
             return None
         return (float(h["gf_form"].iloc[0]), float(h["ga_form"].iloc[0]),
-                float(h["opp_rank_form"].iloc[0]))
-
-    def ultimo_rank(team):
-        r = fifa[fifa["team"] == team].sort_values("rank_date").tail(1)
-        if r.empty:
-            return None
-        return float(r["rank"].iloc[0]), float(r["total_points"].iloc[0])
+                float(h["opp_elo_form"].iloc[0]))
 
     def h2h_actual(home, away):
         """Historial entre ambos (todo el pasado), desde la vista del local."""
@@ -448,32 +632,36 @@ def _fila_features(home_team, away_team, neutral, is_friendly):
         return float(np.mean(diff)), int(len(m))
 
     def fc_rating(team):
-        """Ratings FC26 (att, mid, def, ovr) del equipo, o NaN si no esta."""
-        r = ratings[ratings["team"] == team]
+        """Ratings (att, mid, def, ovr) del equipo en el ultimo año del panel (2026)."""
+        r = ratings[(ratings["team"] == team) & (ratings["year"] == PANEL_YMAX)]
         if r.empty:
             return (np.nan, np.nan, np.nan, np.nan)
         r = r.iloc[0]
         return (float(r["att"]), float(r["mid"]), float(r["def"]), float(r["ovr"]))
+
+    def elo_actual(team):
+        """Ultimo Elo conocido y antiguedad (dias desde su ultimo partido)."""
+        r = elo_now.get(team, np.nan)
+        age = (AS_OF - elo_last_date[team]).days if team in elo_last_date else np.nan
+        return r, age
 
     hf = ultima_forma(home_team)
     af = ultima_forma(away_team)
     if hf is None or af is None:
         print(f"Sin datos suficientes para {home_team} o {away_team}")
         return None
-    hr = ultimo_rank(home_team)
-    ar = ultimo_rank(away_team)
-    if hr is None or ar is None:
-        print(f"Sin ranking FIFA para {home_team} o {away_team}")
-        return None
     h2h_diff, h2h_n = h2h_actual(home_team, away_team)
     h_att, h_mid, h_def, h_ovr = fc_rating(home_team)
     a_att, a_mid, a_def, a_ovr = fc_rating(away_team)
+    h_elo, h_age = elo_actual(home_team)
+    a_elo, a_age = elo_actual(away_team)
     x = pd.DataFrame([{
-        "home_rank": hr[0], "away_rank": ar[0], "rank_diff": ar[0] - hr[0],
-        "home_points": hr[1], "away_points": ar[1],
+        "home_rating_pre_match": h_elo, "away_rating_pre_match": a_elo,
+        "rating_diff": h_elo - a_elo,
+        "rating_age_days_home": h_age, "rating_age_days_away": a_age,
         "home_gf_form": hf[0], "home_ga_form": hf[1],
         "away_gf_form": af[0], "away_ga_form": af[1],
-        "home_opp_rank_form": hf[2], "away_opp_rank_form": af[2],
+        "home_opp_elo_form": hf[2], "away_opp_elo_form": af[2],
         "h2h_diff": h2h_diff, "h2h_n": h2h_n,
         "neutral": neutral, "is_friendly": is_friendly,
         "home_att": h_att, "home_mid": h_mid, "home_def": h_def, "home_ovr": h_ovr,
@@ -484,13 +672,13 @@ def _fila_features(home_team, away_team, neutral, is_friendly):
 
 
 def predecir(home_team, away_team, neutral=0, is_friendly=0):
-    """Predice el marcador (goles esperados) usando forma reciente + ranking FIFA."""
+    """Predice el marcador (goles esperados) usando forma reciente + Elo."""
     fila = _fila_features(home_team, away_team, neutral, is_friendly)
     if fila is None:
         return
     home_team, away_team, x = fila
-    ph = final_models["home_score"].predict(x)[0]
-    pa = final_models["away_score"].predict(x)[0]
+    ph = predict_ens(final_models["home_score"], x)[0]
+    pa = predict_ens(final_models["away_score"], x)[0]
     print(f"{home_team} {ph:.1f} - {pa:.1f} {away_team}")
 
 
@@ -504,8 +692,8 @@ def predecir_prob(home_team, away_team, neutral=0, is_friendly=0, max_goles=6):
     if fila is None:
         return
     home_team, away_team, x = fila
-    lam_h = max(1e-6, float(final_models["home_score"].predict(x)[0]))
-    lam_a = max(1e-6, float(final_models["away_score"].predict(x)[0]))
+    lam_h = max(1e-6, float(predict_ens(final_models["home_score"], x)[0]))
+    lam_a = max(1e-6, float(predict_ens(final_models["away_score"], x)[0]))
 
     ks = np.arange(max_goles + 1)
     p_home = poisson.pmf(ks, lam_h)
@@ -548,37 +736,18 @@ def predecir_prob(home_team, away_team, neutral=0, is_friendly=0, max_goles=6):
 
 
 # ---------------------------------------------------------------------------
-# 8) 1ra fecha del Mundial 2026
-#    neutral=0 para las sedes (Mexico, Canada, USA): juegan de local.
+# 8) Final y 3er puesto del Mundial 2026 (18 jul - 19 jul)
+#    Resultados de semis (ya cargados en results.csv):
+#      France 0 - 2 Spain      (Arlington)  -> Spain a la final
+#      England 1 - 2 Argentina (Atlanta)    -> Argentina a la final
+#    Sedes neutrales -> todos neutral=1.
 # ---------------------------------------------------------------------------
 PARTIDOS = [
-    ("Mexico", "South Africa", 0),            # sede -> local
-    ("South Korea", "Czech Republic", 1),
-    ("Canada", "Bosnia and Herzegovina", 0),  # sede -> local
-    ("United States", "Paraguay", 0),         # sede -> local
-    ("Qatar", "Switzerland", 1),
-    ("Brazil", "Morocco", 1),
-    ("Haiti", "Scotland", 1),
-    ("Australia", "Turkey", 1),
-    ("Germany", "Curaçao", 1),
-    ("Netherlands", "Japan", 1),
-    ("Ivory Coast", "Ecuador", 1),
-    ("Sweden", "Tunisia", 1),
-    ("Spain", "Cape Verde", 1),
-    ("Belgium", "Egypt", 1),
-    ("Saudi Arabia", "Uruguay", 1),
-    ("Iran", "New Zealand", 1),
-    ("France", "Senegal", 1),
-    ("Iraq", "Norway", 1),
-    ("Argentina", "Algeria", 1),
-    ("Austria", "Jordan", 1),
-    ("Portugal", "Congo", 1),
-    ("England", "Croatia", 1),
-    ("Ghana", "Panama", 1),
-    ("Uzbekistan", "Colombia", 1),
+    ("France", "England", 1),      # 3er puesto - Hard Rock Stadium, Miami Gardens (18 jul)
+    ("Spain", "Argentina", 1),     # Final      - MetLife Stadium, East Rutherford (19 jul)
 ]
 
-print("\n=== Prediccion 1ra fecha del Mundial 2026 ===")
+print("\n=== Prediccion Final y 3er puesto del Mundial 2026 ===")
 for home, away, n in PARTIDOS:
     predecir(home, away, neutral=n)
 
@@ -592,6 +761,6 @@ for home, away, n in PARTIDOS:
     if fila is not None:
         filas.append(fila)
 
-CSV_OUT = "predicciones_mundial2026_v2.csv"
+CSV_OUT = "predicciones_mundial2026_final.csv"
 pd.DataFrame(filas).to_csv(CSV_OUT, index=False)
 print(f"\nGuardadas {len(filas)} predicciones en {CSV_OUT}")
