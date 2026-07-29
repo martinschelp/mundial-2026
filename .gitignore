@@ -1,0 +1,19 @@
+# Datos crudos (públicos, descargar de la fuente — ver README)
+results.csv
+fifa_ranking.csv
+
+# Modelos y artefactos pesados
+*.pkl
+*.db
+lgbm_poisson/
+*.xlsx
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# SO
+.DS_Store
